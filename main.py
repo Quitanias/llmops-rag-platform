@@ -3,18 +3,29 @@ import json
 import asyncio
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from pydantic import BaseModel
-from groq import Groq
+from openai import AsyncOpenAI
 import chromadb
 from chromadb.utils import embedding_functions
 
-app = FastAPI(title="LLMOps Agent API - RAG & Upload")
+from config import get_provider_settings
 
-# --- Security & Initialization ---
-API_KEY = os.getenv("GROQ_API_KEY")
-if not API_KEY:
-    raise ValueError("GROQ_API_KEY environment variable is not set.")
+app = FastAPI(title="LLMOps Agent API - Multi-Provider RAG")
 
-groq_client = Groq(api_key=API_KEY)
+# --- Security & LLM Provider Initialization (Abstração) ---
+provider_settings = get_provider_settings()
+PROVIDER = provider_settings["provider"]
+
+if PROVIDER == "ollama":
+    print("[SRE Core] Roteando tráfego para IA Local (Ollama - Estratégia C)")
+else:
+    print("[SRE Core] Roteando tráfego para Nuvem Pública (Groq - Estratégia A)")
+
+llm_client = AsyncOpenAI(
+    base_url=provider_settings["base_url"],
+    api_key=provider_settings["api_key"],
+)
+MODEL_NAME = provider_settings["model"]
+
 
 # --- 1. VECTOR DATABASE CONFIGURATION (RAG) ---
 emb_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
@@ -91,20 +102,19 @@ async def process_question(request: QuestionRequest):
                     "You are a strict SRE assistant. "
                     "CRITICAL: When calling a tool, you MUST use valid JSON arguments. "
                     "NEVER output raw XML or <function> tags. "
-                    "Always reply to the user in Portuguese."
+                    "Reply in the same language as the user."
                 )
             },
             {"role": "user", "content": request.question}
         ]
 
-        # STEP 2: The AI decides which tool to use
-        response = await asyncio.to_thread(
-            groq_client.chat.completions.create,
-            model="llama-3.3-70b-versatile",
+        # STEP 2: The AI decides which tool to use (Nativo Assíncrono)
+        response = await llm_client.chat.completions.create(
+            model=MODEL_NAME,
             messages=messages,
             tools=tools_schema,
             tool_choice="auto",
-            temperature=0.1 # Low temperature to prevent syntax hallucinations
+            temperature=0.1
         )
 
         response_message = response.choices[0].message
@@ -128,20 +138,21 @@ async def process_question(request: QuestionRequest):
                 })
             
             # STEP 4: AI generates the final answer based on the tool's result
-            final_response = await asyncio.to_thread(
-                groq_client.chat.completions.create,
-                model="llama-3.3-70b-versatile",
+            final_response = await llm_client.chat.completions.create(
+                model=MODEL_NAME,
                 messages=messages,
                 temperature=0.1
             )
             final_answer = final_response.choices[0].message.content
             tool_used = True
             
-            # FinOps Metrics
-            used_tokens = final_response.usage.total_tokens
-            estimated_cost = (used_tokens / 1000) * 0.0007 # Base cost for LLaMA 70B
-            print(f"[FinOps] Tokens consumed: {used_tokens}")
-            print(f"[FinOps] Estimated cost: ${estimated_cost:.6f}")
+            # FinOps Metrics (com checagem de segurança, pois IAs locais podem não enviar uso)
+            if hasattr(final_response, "usage") and final_response.usage:
+                used_tokens = final_response.usage.total_tokens
+                # Base cost aproximado para referência de painel SRE
+                estimated_cost = (used_tokens / 1000) * 0.0007 
+                print(f"[FinOps] Tokens consumed: {used_tokens}")
+                print(f"[FinOps] Estimated cost: ${estimated_cost:.6f}")
             
         else:
             final_answer = response_message.content

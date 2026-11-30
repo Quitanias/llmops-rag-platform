@@ -1,7 +1,8 @@
 fastapi
 uvicorn
 pydantic
-groq
+openai
 chromadb
 sentence-transformers
 python-multipart
+python-dotenv

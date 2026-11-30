@@ -1,0 +1,3 @@
+A nova regra de deploy para produção exige que todos os scripts Terraform passem pelo validador de custos do Harness. 
+
+O deploy de containers no cluster K8s deve ser feito exclusivamente usando imagens que passaram pelo scanner de vulnerabilidades do Trivy.

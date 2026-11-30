@@ -1,211 +1,144 @@
+# LLMOps RAG Platform
+
+A small, self-hosted question-answering service over internal platform manuals. It combines a
+local Chroma vector store with an OpenAI-compatible chat model — Groq in the cloud, or Ollama on
+your machine — behind a FastAPI service with two endpoints and a test suite.
+
+The service is an agent, not a single prompt: the model decides when to call a tool, the tool runs
+locally, and the answer is generated from the tool's output. Today that tool is a semantic search
+over the manual; the same loop would carry a runbook lookup, a metrics query or a ticket search.
+
+## How it works
+
+1. `ingest.py` chunks a plain-text manual and stores the chunks in `vector_db/` (Chroma), embedded
+   with `sentence-transformers` (`paraphrase-multilingual-MiniLM-L12-v2`, 384 dimensions).
+2. `POST /ask` sends the question to the configured provider with a single tool available:
+   `search_sre_manual`. If the model calls it, the retrieved chunks are appended to the
+   conversation and the model writes the final answer from them.
+3. Token usage is logged after each model call, which is enough to put a per-request cost estimate
+   next to the service in a dashboard.
+4. `POST /upload_document` adds a `.txt` file to the collection without a rebuild.
+
+## Stack
+
+| Concern | Choice |
+|---|---|
+| API | FastAPI + Uvicorn |
+| Vector store | Chroma (persistent, embedded) |
+| Embeddings | `sentence-transformers`, multilingual, run locally |
+| Chat model | Any OpenAI-compatible endpoint: Groq (cloud) or Ollama (local) |
+| Tests | `pytest` / `unittest` for provider configuration |
+| Container | `python:3.12-slim`, non-root |
+
+## Quick start
+
 ```bash
-# LLMOps RAG Platform — Enterprise Question Answering, Fast
-
-LLMOps RAG Platform is a production-ready, developer-first Question Answering API that combines a local Chroma vector store with the Groq chat model to convert your technical manuals into an on-demand, accurate knowledge assistant.
-
-Whether you're building internal SRE tooling, embedding searchable docs in a support portal, or standing up a secure RAG service behind your network, this repo gives you a concise, reproducible starting point.
-
-Why this project matters:
-
-- Fast developer iteration: local vector DB + lightweight FastAPI service.
-- Focused answers: retrieval-augmented prompts and low-temperature model calls reduce hallucination.
-- Docker-ready: package and ship a reproducible runtime.
-
-## What's included
-
-- `ingest.py` — build the local vector database from `platform_manual.txt` (splits, enriches and stores embeddings).
-- `vector_db/` — persistent Chroma DB folder produced by ingestion.
-- `main.py` — FastAPI service exposing a single conversational endpoint: `POST /ask`.
-- `requirements.txt` — Python dependencies.
-- `Dockerfile` — how to containerize the service for deployment.
-
-## Quick Benefits (elevator pitch)
-
-- Answer production-grade SRE and ops questions directly from your manuals.
-- Ship a small, auditable RAG service that keeps sensitive documentation in your environment.
-- Reduce support overhead by surfacing precise, context-backed answers.
-
-## Requirements
-
-- Python 3.11+ (tested on 3.12)
-- Docker (optional, for packaging)
-
-Install dependencies:
-
-```bash
+python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
+
+cp .env.example .env          # then edit if you use Groq
+python ingest.py             # builds vector_db/ from manual_sre.txt
+python main.py               # http://127.0.0.1:8000/docs
 ```
 
-## Configuration
+### Configuration
 
-1. Set your Groq API key as an environment variable:
+`.env` is gitignored; `.env.example` documents the two variables.
+
+```env
+ACTIVE_LLM_PROVIDER=ollama   # or "groq"
+GROQ_API_KEY=                # required only when the provider is "groq"
+```
+
+With Ollama, pull the model configured in `config.py` first:
 
 ```bash
-export GROQ_API_KEY="your_api_key_here"
+ollama run qwen2.5:1.5b
 ```
 
-2. Ensure `vector_db/` is writable.
+`config.py` validates the provider and raises on a missing key, so a misconfigured deployment
+fails at startup instead of on the first question.
 
-Security note: Never commit `GROQ_API_KEY` to source control — use secrets management for production.
+## API
 
-## Build the vector database
-
-Before using the API, create or refresh the vector store from your manual:
+### `POST /ask`
 
 ```bash
-python ingest.py
+curl -X POST http://127.0.0.1:8000/ask \
+  -H "Content-Type: application/json" \
+  -d '{"question": "How do I roll back a deployment?"}'
 ```
 
-This reads `platform_manual.txt`, creates enriched chunks, and stores them in `vector_db/` under the `sre_manual` collection.
+```json
+{
+  "question": "How do I roll back a deployment?",
+  "tool_used": true,
+  "answer": "..."
+}
+```
 
-If you update your manual, run the same command to refresh the index.
+`tool_used` tells you whether the answer came from the manual or from the model's own knowledge.
 
-## Run locally
+### `POST /upload_document`
 
-Start the API:
+Multipart upload of a `.txt` file. The text is split on blank lines, chunked, embedded and added to
+the `sre_manual` collection with ids derived from the filename.
 
 ```bash
-python main.py
+curl -X POST http://127.0.0.1:8000/upload_document -F "file=@runbook.txt"
 ```
 
-By default the app listens on `0.0.0.0:8000` (suitable for Docker). Locally you can reach it at:
+## Docker
 
-```text
-http://127.0.0.1:8000
-```
-
-## Docker (recommended for reproducible deployments)
-
-Build the image:
+The image contains the code and the manual, not the vector store: the index is a build artefact, so
+it is mounted (or generated inside the container) rather than baked into the image.
 
 ```bash
 docker build -t llmops-rag-platform .
+docker run --rm -p 8000:8000 \
+  -e ACTIVE_LLM_PROVIDER=groq -e GROQ_API_KEY \
+  -v "$(pwd)/vector_db:/app/vector_db" \
+  llmops-rag-platform
 ```
 
-Run the container (inject your API key):
+The container runs as uid 10001. When mounting `vector_db/`, make sure that uid can read it — and
+write it if you use `/upload_document`. Files created by your local user are usually world-readable,
+so reads work out of the box.
+
+## Tests
 
 ```bash
-docker run --rm -p 8000:8000 -e GROQ_API_KEY="your_api_key_here" llmops-rag-platform
+pytest -q
 ```
 
-Note: If you want the container to include a prebuilt `vector_db/`, generate `vector_db/` locally with `python ingest.py` and include it during image build (the existing Dockerfile copies `vector_db/` into the image).
+`tests/test_config.py` covers the provider switch: the Ollama defaults, and the error raised when
+`groq` is selected without a key. It does not evaluate retrieval or answer quality — see
+`docs/adr/0005-testing-strategy-for-a-rag-service.md` for what is missing and why.
 
-## API Reference — Developer Examples
+## Project layout
 
-## Uploading and Updating Data
-
-There are a few common ways to get your manual or a prebuilt vector database into the running service. Pick the workflow that fits your deployment strategy:
-
-- Include a prebuilt `vector_db/` in the image (bake it in):
-
-  1. Generate the index locally:
-
-  ```bash
-  python ingest.py
-  ```
-
-  2. Build the Docker image (the `Dockerfile` copies `vector_db/` into the image):
-
-  ```bash
-  docker build -t llmops-rag-platform .
-  ```
-
-- Mount the `vector_db/` directory at runtime (preferred for iterative development):
-
-  ```bash
-  docker run --rm -p 8000:8000 \
-    -e GROQ_API_KEY="your_api_key_here" \
-    -v $(pwd)/vector_db:/app/vector_db \
-    llmops-rag-platform
-  ```
-
-  This lets you regenerate `vector_db/` locally (with `python ingest.py`) without rebuilding the image; simply restart the container to pick up changes.
-
-- Update the manual and rebuild the index:
-
-  1. Edit `platform_manual.txt`.
-  2. Run:
-
-  ```bash
-  python ingest.py
-  ```
-
-  3. Restart the service (or rebuild the image if you baked the index into it).
-
-- Note about upload endpoints: this project does not include an HTTP "upload" endpoint to push documents directly to the running API. If you need that workflow (upload → ingest → live update), I can add an `/upload` endpoint that accepts files, runs the ingestion for the new document, and updates the Chroma collection in place.
-
-Notes:
-
-- Avoid concurrent writes to `vector_db/` from multiple processes. Use a single ingest job or offline rebuilds.
-- When mounting a host directory, ensure ownership and file permissions allow the container user to read the index.
-
-
-Endpoint: `POST /ask`
-
-Request JSON schema:
-
-```json
-{
-  "question": "<your question here>"
-}
+```
+config.py            # provider selection and validation
+main.py              # FastAPI app, agent loop, tools, endpoints
+ingest.py            # manual -> chunks -> embeddings -> Chroma
+manual_sre.txt       # the corpus (Portuguese/English platform manual)
+tests/               # provider configuration tests
+docs/adr/            # architecture decisions and their trade-offs
 ```
 
-Successful response:
+## Design decisions
 
-```json
-{
-  "question": "Does Harness optimize costs?",
-  "answer": "...model generated answer..."
-}
-```
+`docs/adr/` records the choices behind the repo, including the honest ones: why Chroma and not a
+server-side vector database, why the provider is abstracted behind an OpenAI-compatible client, and
+how secrets ended up being handled (and mishandled) along the way.
 
-Curl example:
+## Known limitations
 
-```bash
-curl -X POST "http://127.0.0.1:8000/ask" \
-  -H "Content-Type: application/json" \
-  -d '{"question": "Does Harness optimize costs?"}'
-```
+- No authentication, rate limiting, or request quotas; it is meant to sit behind a private network.
+- Chroma is single-process: concurrent writers will conflict. Rebuild the index offline.
+- No golden question/answer set, so retrieval quality changes are not measured yet.
+- The corpus is a single manual file; there is no document-level provenance in the answers.
 
-Python example (requests):
+## License
 
-```python
-import requests
-
-resp = requests.post(
-    "http://127.0.0.1:8000/ask",
-    json={"question": "Does Harness optimize costs?"}
-)
-print(resp.json())
-```
-
-Advanced example: using `curl` with Docker-hosted service (from host):
-
-```bash
-curl -X POST "http://localhost:8000/ask" \
-  -H "Content-Type: application/json" \
-  -d '{"question": "How do I apply Terraform in prod?"}'
-```
-
-## Troubleshooting & Tips
-
-- If you get an authentication error, confirm `GROQ_API_KEY` is set in the environment used to start the app.
-- If no results are returned, check that `vector_db/` exists and was generated with `ingest.py`.
-- To debug retrieval, inspect the `vector_db/` folder and run `ingest.py` again to ensure chunks were created.
-- Consider instrumenting `main.py` to log `retrieved_texts` during development (avoid logging sensitive sections in production).
-
-## Cost and token usage
-
-- Models are typically billed per token. Total cost per request depends on the number of input tokens (your prompt + retrieved context) plus the output tokens generated by the model. Check Groq's pricing page for exact rates.
-- Keep input size small: limit `n_results`, shorten or summarize retrieved chunks, and keep system/user messages concise.
-- Use generation caps (for example, `max_tokens`) if supported by the SDK to bound output length and cost.
-- Reduce calls and reuse work: cache common answers, precompute embeddings, and batch related queries where possible.
-- Monitor and enforce limits: log token counts per request (input/output), set request quotas, and add rate limiting to the API to avoid runaway costs.
-- Tip: summarizing long documents before storing them or storing both full and short summaries lets you choose cheaper, shorter context for typical queries.
-
-## Next steps — production hardening
-
-- Move `GROQ_API_KEY` to a secrets manager (Vault, AWS Secrets Manager, etc.).
-- Add health checks and readiness probes for orchestration (Kubernetes `livenessProbe` / `readinessProbe`).
-- Limit model call concurrency and add rate limiting to the FastAPI app.
-- Add tests validating that important manual sections are answerable by the endpoint.
+MIT — see [LICENSE](LICENSE).

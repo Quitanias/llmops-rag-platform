@@ -1,28 +1,57 @@
-name: LLMOps Pipeline
+name: CI
 
 on:
   push:
     branches: [ "main" ]
   pull_request:
-    branches: [ "main" ]
+
+# Nothing here writes to the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build:
+  tests:
+    name: Unit tests
     runs-on: ubuntu-latest
 
     steps:
-    - name: Check out the code
-      uses: actions/checkout@v3
+      - name: Check out the code
+        uses: actions/checkout@v4
 
-    - name: Build the Docker Image
-      run: |
-        echo "Building the AI API container..."
-        docker build -t llmops-rag-api:latest .
-        
-    - name: Test Container Startup
-      run: |
-        echo "Testing if the container starts correctly..."
-        # We pass a dummy API key just to allow the container to start for a health check
-        docker run -d -p 8000:8000 -e GROQ_API_KEY="dummy_key" --name rag_api llmops-rag-api:latest
-        sleep 5
-        docker logs rag_api
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run tests
+        run: pytest -q
+
+  image:
+    name: Image build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Build the image
+        run: docker build -t llmops-rag-api:ci .
+
+      # A build alone would have passed while the image was missing config.py
+      # (COPY main.py only) and dying on the first import. Import the module the
+      # app needs to prove the runtime actually starts.
+      - name: Check the image can import its configuration
+        run: docker run --rm llmops-rag-api:ci python -c "import config; print('config import ok')"

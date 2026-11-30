@@ -16,7 +16,7 @@ collection = client.get_or_create_collection(
 )
 
 # Read the local text file
-with open("platform_manual.txt", "r", encoding="utf-8") as f:
+with open("manual_sre.txt", "r", encoding="utf-8") as f:
     text = f.read()
 
 # Split the text into chunks using double newlines

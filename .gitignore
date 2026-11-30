@@ -1,2 +1,17 @@
-vector_db
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+
+# Python
 __pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Generated artefacts
+# The Chroma store is built from the manual with `python ingest.py`; keeping it
+# in git adds binary noise and hides which manual version produced it.
+vector_db/
